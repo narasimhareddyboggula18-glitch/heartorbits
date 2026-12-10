@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { ArrowLeft, ArrowRight, RotateCcw } from 'lucide-react'
+import { ArrowLeft, ArrowRight, RotateCcw, Sparkles } from 'lucide-react'
 import { PhotoMemory } from '../types'
 import { soundEngine } from '../utils/soundEngine'
 
@@ -10,109 +10,88 @@ interface PhotoAsciiRevealWidgetProps {
   onContinue: () => void
 }
 
-interface TwinkleStar {
+type PortraitStyle = 'hybrid-4k' | 'pure-4k' | 'ascii-matrix'
+
+interface StarDot {
   x: number
   y: number
   r: number
   phase: number
   speed: number
-  driftX: number
+  baseAlpha: number
 }
 
-interface CloudPuff {
-  xRatio: number
-  yRatio: number
-  rx: number
-  ry: number
-  speed: number
-  alpha: number
-  layer: 'back' | 'front'
+interface ConvergingGlyph {
+  sx: number
+  sy: number
+  tx: number
+  ty: number
+  cpOffsetX: number
+  cpOffsetY: number
+  delay: number
+  color: string
+  char: string
+  size: number
+  twinklePhase: number
+  twinkleSpeed: number
+  bright: boolean
 }
 
-interface BlossomParticle {
+interface GlintSpark {
   x: number
   y: number
-  vx: number
-  vy: number
+  color: string
+  phase: number
+  speed: number
   size: number
-  rot: number
-  vr: number
-  alpha: number
-  decay: number
-  ambient: boolean
 }
 
-interface BrushSeed {
-  angle: number
-  distFactor: number
-  rFactor: number
-  delay: number
-}
+const ASCII_RAMP = ' .:-=+*#%@'
 
 /**
- * Draws a cached 5-petal glowing pink-and-white sakura blossom sprite for silky 60fps canvas rendering.
- */
-function createSakuraSprite(): HTMLCanvasElement {
-  const size = 48
-  const c = document.createElement('canvas')
-  c.width = size
-  c.height = size
-  const ctx = c.getContext('2d')
-  if (!ctx) return c
-
-  const cx = size / 2
-  const cy = size / 2
-  for (let i = 0; i < 5; i++) {
-    ctx.save()
-    ctx.translate(cx, cy)
-    ctx.rotate((i * Math.PI * 2) / 5)
-    const grad = ctx.createRadialGradient(0, -10, 1, 0, -10, 12)
-    grad.addColorStop(0, '#ffffff')
-    grad.addColorStop(0.55, '#fbcfe8')
-    grad.addColorStop(1, '#f472b6')
-    ctx.fillStyle = grad
-    ctx.beginPath()
-    ctx.moveTo(0, 0)
-    ctx.bezierCurveTo(-8, -7, -9, -18, 0, -20)
-    ctx.bezierCurveTo(9, -18, 8, -7, 0, 0)
-    ctx.closePath()
-    ctx.fill()
-    ctx.restore()
-  }
-
-  ctx.fillStyle = '#fde68a'
-  ctx.beginPath()
-  ctx.arc(cx, cy, 3.2, 0, Math.PI * 2)
-  ctx.fill()
-  return c
-}
-
-/**
- * Full-page twilight sky + drifting clouds + blossom brush reveal of the user's exact sharp photo
- * followed by a luminous handwritten cursive name animation, matching the uploaded video.
+ * Full-viewport 4K cosmic particle-matrix reveal inspired by animated-ascii-portrait:
+ * 1. Preserves exact aspect ratio & full portrait framing (no cropping or stretching).
+ * 2. Renders at up to 3x retina/4K backing pixel resolution with high-quality resampling.
+ * 3. Assembles from swirling luminous glyphs into a razor-sharp 4K portrait fused with
+ *    a fine starlight ASCII mosaic, live twinkling highlights, and interactive cursor focus.
  */
 export const PhotoAsciiRevealWidget: React.FC<PhotoAsciiRevealWidgetProps> = ({
   photos,
   recipient,
-  continueLabel = 'Continue →',
+  continueLabel = 'Continue ✨',
   onContinue,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const spawnPointerBlossomRef = useRef<((x: number, y: number) => void) | null>(
-    null
-  )
+  const pointerRef = useRef<{ x: number; y: number; active: boolean }>({
+    x: 0,
+    y: 0,
+    active: false,
+  })
+  const styleRef = useRef<PortraitStyle>('hybrid-4k')
 
   const [photoIdx, setPhotoIdx] = useState(0)
   const [replayCount, setReplayCount] = useState(0)
+  const [styleMode, setStyleMode] = useState<PortraitStyle>('hybrid-4k')
+  const [resizeTick, setResizeTick] = useState(0)
   const [ready, setReady] = useState(false)
 
   const activePhoto = photos[photoIdx] || photos[0]
+
+  useEffect(() => {
+    styleRef.current = styleMode
+  }, [styleMode])
 
   useEffect(() => {
     if (!activePhoto) {
       onContinue()
     }
   }, [activePhoto, onContinue])
+
+  useEffect(() => {
+    const onResize = () => setResizeTick((t) => t + 1)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
 
   useEffect(() => {
     if (!activePhoto?.dataUrl) return
@@ -125,7 +104,6 @@ export const PhotoAsciiRevealWidget: React.FC<PhotoAsciiRevealWidgetProps> = ({
     let rafId = 0
     setReady(false)
 
-    const sakuraSprite = createSakuraSprite()
     const img = new Image()
 
     img.onload = () => {
@@ -133,161 +111,193 @@ export const PhotoAsciiRevealWidget: React.FC<PhotoAsciiRevealWidgetProps> = ({
 
       const viewW = window.innerWidth
       const viewH = window.innerHeight
-      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      // High-DPI up to 3x for crisp 4K display clarity
+      const dpr = Math.min(window.devicePixelRatio || 1, 3)
 
-      canvas.width = viewW * dpr
-      canvas.height = viewH * dpr
+      canvas.width = Math.round(viewW * dpr)
+      canvas.height = Math.round(viewH * dpr)
       canvas.style.width = `${viewW}px`
       canvas.style.height = `${viewH}px`
 
-      // Fit full photo clearly & large in upper-center above the bottom controls & clouds
-      const maxPhotoW = Math.min(viewW * 0.9, 860)
-      const maxPhotoH = viewH * 0.72
-      const aspect = img.width / Math.max(1, img.height)
+      // Safe viewport frame ensuring 100% of the full image always fits cleanly
+      const topPad = 68
+      const bottomPad = 128
+      const sidePad = Math.max(20, Math.round(viewW * 0.04))
+      const availW = Math.max(240, viewW - sidePad * 2)
+      const availH = Math.max(220, viewH - topPad - bottomPad)
 
-      let drawW = maxPhotoW
-      let drawH = Math.round(drawW / aspect)
-      if (drawH > maxPhotoH) {
-        drawH = Math.round(maxPhotoH)
-        drawW = Math.round(drawH * aspect)
-      }
+      const natW = Math.max(1, img.naturalWidth || img.width)
+      const natH = Math.max(1, img.naturalHeight || img.height)
+      const fitScale = Math.min(availW / natW, availH / natH)
+
+      const drawW = Math.max(120, Math.round(natW * fitScale))
+      const drawH = Math.max(120, Math.round(natH * fitScale))
       const offsetX = Math.round((viewW - drawW) / 2)
-      const offsetY = Math.round(
-        Math.max(48, Math.min(viewH * 0.14, (viewH * 0.76 - drawH) / 2 + 24))
-      )
+      const offsetY = Math.round(topPad + (availH - drawH) / 2)
 
-      // Pre-render the FULL sharp photo with only a tiny ~6% soft border feather
-      const featheredPhoto = document.createElement('canvas')
-      featheredPhoto.width = drawW
-      featheredPhoto.height = drawH
-      const fctx = featheredPhoto.getContext('2d')
-      if (!fctx) return
+      // 1. Pre-render 4K-crisp full photo layer with subtle outer vignette only (outer 4% edge)
+      const sharpCanvas = document.createElement('canvas')
+      sharpCanvas.width = Math.round(drawW * dpr)
+      sharpCanvas.height = Math.round(drawH * dpr)
+      const sctx = sharpCanvas.getContext('2d')
+      if (!sctx) return
 
-      fctx.imageSmoothingEnabled = true
-      fctx.imageSmoothingQuality = 'high'
-      fctx.drawImage(img, 0, 0, drawW, drawH)
+      sctx.scale(dpr, dpr)
+      sctx.imageSmoothingEnabled = true
+      sctx.imageSmoothingQuality = 'high'
+      sctx.drawImage(img, 0, 0, drawW, drawH)
 
-      fctx.globalCompositeOperation = 'destination-in'
-      const hFeather = fctx.createLinearGradient(0, 0, drawW, 0)
-      hFeather.addColorStop(0, 'rgba(255,255,255,0)')
-      hFeather.addColorStop(0.05, 'rgba(255,255,255,1)')
-      hFeather.addColorStop(0.95, 'rgba(255,255,255,1)')
-      hFeather.addColorStop(1, 'rgba(255,255,255,0)')
-      fctx.fillStyle = hFeather
-      fctx.fillRect(0, 0, drawW, drawH)
+      // Very delicate outer-edge fade so the photo blends organically into the dark cosmos
+      sctx.globalCompositeOperation = 'destination-in'
+      const hEdge = sctx.createLinearGradient(0, 0, drawW, 0)
+      hEdge.addColorStop(0, 'rgba(255,255,255,0)')
+      hEdge.addColorStop(0.035, 'rgba(255,255,255,1)')
+      hEdge.addColorStop(0.965, 'rgba(255,255,255,1)')
+      hEdge.addColorStop(1, 'rgba(255,255,255,0)')
+      sctx.fillStyle = hEdge
+      sctx.fillRect(0, 0, drawW, drawH)
 
-      const vFeather = fctx.createLinearGradient(0, 0, 0, drawH)
-      vFeather.addColorStop(0, 'rgba(255,255,255,0)')
-      vFeather.addColorStop(0.05, 'rgba(255,255,255,1)')
-      vFeather.addColorStop(0.9, 'rgba(255,255,255,1)')
-      vFeather.addColorStop(1, 'rgba(255,255,255,0)')
-      fctx.fillStyle = vFeather
-      fctx.fillRect(0, 0, drawW, drawH)
-      fctx.globalCompositeOperation = 'source-over'
+      const vEdge = sctx.createLinearGradient(0, 0, 0, drawH)
+      vEdge.addColorStop(0, 'rgba(255,255,255,0)')
+      vEdge.addColorStop(0.035, 'rgba(255,255,255,1)')
+      vEdge.addColorStop(0.955, 'rgba(255,255,255,1)')
+      vEdge.addColorStop(1, 'rgba(255,255,255,0)')
+      sctx.fillStyle = vEdge
+      sctx.fillRect(0, 0, drawW, drawH)
+      sctx.globalCompositeOperation = 'source-over'
 
-      // Dynamic reveal mask & painted layer
-      const maskCanvas = document.createElement('canvas')
-      maskCanvas.width = drawW
-      maskCanvas.height = drawH
-      const mctx = maskCanvas.getContext('2d')
-      if (!mctx) return
+      // 2. Sample portrait pixels onto high-density ASCII grid
+      const cellSize = Math.max(4, Math.min(6, Math.round(Math.min(drawW, drawH) / 135)))
+      const cols = Math.max(24, Math.floor(drawW / cellSize))
+      const rows = Math.max(24, Math.floor(drawH / cellSize))
 
-      const composedPhoto = document.createElement('canvas')
-      composedPhoto.width = drawW
-      composedPhoto.height = drawH
-      const cctx = composedPhoto.getContext('2d')
-      if (!cctx) return
+      const sampleCanvas = document.createElement('canvas')
+      sampleCanvas.width = cols
+      sampleCanvas.height = rows
+      const smCtx = sampleCanvas.getContext('2d')
+      if (!smCtx) return
+      smCtx.imageSmoothingEnabled = true
+      smCtx.imageSmoothingQuality = 'high'
+      smCtx.drawImage(img, 0, 0, cols, rows)
+      const pixelData = smCtx.getImageData(0, 0, cols, rows).data
 
-      // Precomputed organic outward reveal strokes
-      const seeds: BrushSeed[] = Array.from({ length: 68 }, (_, i) => {
-        const ring = i < 12 ? 0.12 : i < 34 ? 0.36 : 0.62
-        return {
-          angle: (i / 17) * Math.PI * 2 + (Math.random() - 0.5) * 0.55,
-          distFactor: ring + Math.random() * 0.25,
-          rFactor: 0.14 + Math.random() * 0.18,
-          delay: ring * 1.9 + Math.random() * 0.45,
-        }
-      })
-      const spawnedSeedBlossom = new Uint8Array(seeds.length)
+      // Pre-render the ultra-sharp ASCII mosaic layer ONCE at full DPR resolution
+      const asciiCanvas = document.createElement('canvas')
+      asciiCanvas.width = Math.round(drawW * dpr)
+      asciiCanvas.height = Math.round(drawH * dpr)
+      const actx = asciiCanvas.getContext('2d')
+      if (!actx) return
 
-      // Twinkling background stars
-      const stars: TwinkleStar[] = Array.from({ length: 145 }, () => ({
-        x: Math.random() * viewW,
-        y: Math.random() * viewH * 0.85,
-        r: 0.8 + Math.random() * 1.8,
-        phase: Math.random() * Math.PI * 2,
-        speed: 0.02 + Math.random() * 0.035,
-        driftX: (Math.random() - 0.5) * 0.08,
-      }))
+      actx.scale(dpr, dpr)
+      actx.fillStyle = 'rgba(4, 5, 10, 0.96)'
+      actx.fillRect(0, 0, drawW, drawH)
+      actx.textAlign = 'center'
+      actx.textBaseline = 'middle'
+      const glyphFontSize = Math.max(5, cellSize + 1.1)
+      actx.font = `700 ${glyphFontSize}px "JetBrains Mono", "Fira Code", Consolas, monospace`
 
-      // Fluffy layered clouds along lower sky
-      const clouds: CloudPuff[] = [
-        { xRatio: 0.14, yRatio: 0.74, rx: 190, ry: 72, speed: 6, alpha: 0.14, layer: 'back' },
-        { xRatio: 0.46, yRatio: 0.68, rx: 230, ry: 82, speed: -4.5, alpha: 0.12, layer: 'back' },
-        { xRatio: 0.82, yRatio: 0.73, rx: 210, ry: 75, speed: 5.5, alpha: 0.14, layer: 'back' },
-        { xRatio: 0.1, yRatio: 0.88, rx: 220, ry: 96, speed: 8, alpha: 0.32, layer: 'front' },
-        { xRatio: 0.32, yRatio: 0.91, rx: 250, ry: 105, speed: -6, alpha: 0.38, layer: 'front' },
-        { xRatio: 0.55, yRatio: 0.89, rx: 260, ry: 102, speed: 7, alpha: 0.36, layer: 'front' },
-        { xRatio: 0.78, yRatio: 0.91, rx: 240, ry: 108, speed: -7.5, alpha: 0.38, layer: 'front' },
-        { xRatio: 0.96, yRatio: 0.88, rx: 200, ry: 92, speed: 5.5, alpha: 0.3, layer: 'front' },
-      ]
+      const convergingGlyphs: ConvergingGlyph[] = []
+      const glints: GlintSpark[] = []
+      const centerX = offsetX + drawW / 2
+      const centerY = offsetY + drawH / 2
+      const stepForParticles = cols * rows > 14000 ? 2 : 1
 
-      // Drifting blossoms
-      const blossoms: BlossomParticle[] = Array.from({ length: 28 }, () => ({
-        x: offsetX + Math.random() * drawW,
-        y: offsetY + Math.random() * drawH,
-        vx: (Math.random() - 0.5) * 0.55,
-        vy: -0.25 - Math.random() * 0.45,
-        size: 14 + Math.random() * 14,
-        rot: Math.random() * Math.PI * 2,
-        vr: (Math.random() - 0.5) * 0.035,
-        alpha: 0.55 + Math.random() * 0.35,
-        decay: 0,
-        ambient: true,
-      }))
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const idx = (r * cols + c) * 4
+          const red = pixelData[idx]
+          const green = pixelData[idx + 1]
+          const blue = pixelData[idx + 2]
+          const alpha = pixelData[idx + 3]
+          if (alpha < 15) continue
 
-      spawnPointerBlossomRef.current = (px: number, py: number) => {
-        if (blossoms.length > 90) return
-        for (let k = 0; k < 2; k++) {
-          blossoms.push({
-            x: px + (Math.random() - 0.5) * 18,
-            y: py + (Math.random() - 0.5) * 18,
-            vx: (Math.random() - 0.5) * 1.4,
-            vy: -0.7 - Math.random() * 0.9,
-            size: 14 + Math.random() * 14,
-            rot: Math.random() * Math.PI * 2,
-            vr: (Math.random() - 0.5) * 0.07,
-            alpha: 0.95,
-            decay: 0.015,
-            ambient: false,
-          })
-        }
-      }
-
-      const drawCloudLayer = (layer: 'back' | 'front', elapsed: number) => {
-        for (const cl of clouds) {
-          if (cl.layer !== layer) continue
-          const cx =
-            ((cl.xRatio * viewW + elapsed * cl.speed) % (viewW + cl.rx * 2)) -
-            cl.rx * 0.2
-          const cy = cl.yRatio * viewH
-          const g = ctx.createRadialGradient(
-            cx,
-            cy,
-            cl.rx * 0.1,
-            cx,
-            cy,
-            cl.rx
+          const lum = (0.299 * red + 0.587 * green + 0.114 * blue) / 255
+          const charIdx = Math.min(
+            ASCII_RAMP.length - 1,
+            Math.max(1, Math.floor(lum * (ASCII_RAMP.length - 1)))
           )
-          g.addColorStop(0, `rgba(240, 238, 255, ${cl.alpha})`)
-          g.addColorStop(0.55, `rgba(199, 194, 244, ${cl.alpha * 0.65})`)
-          g.addColorStop(1, 'rgba(155, 148, 220, 0)')
-          ctx.fillStyle = g
-          ctx.beginPath()
-          ctx.ellipse(cx, cy, cl.rx, cl.ry, 0, 0, Math.PI * 2)
-          ctx.fill()
+          const ch = ASCII_RAMP[charIdx]
+
+          // Boost dark tone readability slightly inside ASCII-only mode without washing out contrast
+          const boost = lum < 0.14 ? 1.35 : 1.08
+          const cr = Math.min(255, Math.round(red * boost))
+          const cg = Math.min(255, Math.round(green * boost))
+          const cb = Math.min(255, Math.round(blue * boost))
+          const colorStr = `rgb(${cr},${cg},${cb})`
+
+          const localX = (c + 0.5) * cellSize
+          const localY = (r + 0.5) * cellSize
+
+          // Edge vignette fade on ASCII canvas too
+          const nx = c / cols
+          const ny = r / rows
+          const edgeAlpha =
+            Math.min(1, nx / 0.04, (1 - nx) / 0.04) *
+            Math.min(1, ny / 0.04, (1 - ny) / 0.045)
+
+          if (edgeAlpha > 0.04) {
+            actx.globalAlpha = edgeAlpha * (0.28 + lum * 0.72)
+            actx.fillStyle = colorStr
+            actx.fillText(ch, localX, localY)
+          }
+
+          // Collect representative twinkling highlight specks (like video 00:08-00:19)
+          if (lum > 0.58 && (r * 31 + c * 17) % 29 === 0 && glints.length < 240) {
+            glints.push({
+              x: offsetX + localX,
+              y: offsetY + localY,
+              color: `rgba(${Math.min(255, cr + 45)},${Math.min(255, cg + 45)},${Math.min(255, cb + 55)},1)`,
+              phase: Math.random() * Math.PI * 2,
+              speed: 2.2 + Math.random() * 2.6,
+              size: 1.2 + Math.random() * 1.4,
+            })
+          }
+
+          // Build converging particle-stars for the opening swirl assembly
+          if (
+            (r % stepForParticles === 0 && c % stepForParticles === 0) ||
+            (lum > 0.65 && (r + c) % 2 === 0)
+          ) {
+            if (convergingGlyphs.length < 4400) {
+              const angle = Math.random() * Math.PI * 2
+              const burstDist = 20 + Math.random() * Math.min(drawW, drawH) * 0.58
+              const distFromCenter = Math.hypot(
+                offsetX + localX - centerX,
+                offsetY + localY - centerY
+              )
+              const normDist =
+                distFromCenter / Math.max(1, Math.hypot(drawW / 2, drawH / 2))
+
+              convergingGlyphs.push({
+                sx: centerX + Math.cos(angle) * burstDist,
+                sy: centerY + Math.sin(angle) * burstDist,
+                tx: offsetX + localX,
+                ty: offsetY + localY,
+                cpOffsetX: (Math.random() - 0.5) * 140,
+                cpOffsetY: (Math.random() - 0.5) * 140,
+                delay: normDist * 0.55 + Math.random() * 0.35,
+                color: colorStr,
+                char: ch,
+                size: Math.max(5.5, cellSize * (stepForParticles === 2 ? 1.2 : 1.0)),
+                twinklePhase: Math.random() * Math.PI * 2,
+                twinkleSpeed: 2 + Math.random() * 3,
+                bright: lum > 0.45,
+              })
+            }
+          }
         }
       }
+      actx.globalAlpha = 1
+
+      // Background cosmic starfield
+      const stars: StarDot[] = Array.from({ length: 165 }, () => ({
+        x: Math.random() * viewW,
+        y: Math.random() * viewH,
+        r: 0.6 + Math.random() * 1.4,
+        phase: Math.random() * Math.PI * 2,
+        speed: 0.018 + Math.random() * 0.032,
+        baseAlpha: 0.2 + Math.random() * 0.55,
+      }))
 
       const startTime = performance.now()
       let unlockedFlag = false
@@ -295,155 +305,178 @@ export const PhotoAsciiRevealWidget: React.FC<PhotoAsciiRevealWidgetProps> = ({
       const render = (now: number) => {
         if (cancelled) return
         const elapsed = (now - startTime) / 1000
-        if (!unlockedFlag && elapsed > 2.3) {
+        if (!unlockedFlag && elapsed > 2.2) {
           unlockedFlag = true
           setReady(true)
         }
 
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
 
-        // 1. Dreamy Indigo-Twilight Sky Gradient (matching video 00:04 - 00:21)
-        const sky = ctx.createLinearGradient(0, 0, 0, viewH)
-        sky.addColorStop(0, '#0c0f30')
-        sky.addColorStop(0.45, '#252761')
-        sky.addColorStop(0.78, '#4a4789')
-        sky.addColorStop(1, '#7169ab')
-        ctx.fillStyle = sky
+        // 1. Deep Cosmic Obsidian Canvas (#04050b -> #0b0d1e -> #04050b)
+        const bgGrad = ctx.createRadialGradient(
+          centerX,
+          centerY,
+          40,
+          centerX,
+          centerY,
+          Math.max(viewW, viewH) * 0.72
+        )
+        bgGrad.addColorStop(0, '#0f1229')
+        bgGrad.addColorStop(0.55, '#070914')
+        bgGrad.addColorStop(1, '#030408')
+        ctx.fillStyle = bgGrad
         ctx.fillRect(0, 0, viewW, viewH)
 
-        // 2. Twinkling Starry Sky
+        // 2. Ambient Cosmic Stars
         for (const s of stars) {
-          s.x += s.driftX
           s.phase += s.speed
-          if (s.x < 0) s.x = viewW
-          if (s.x > viewW) s.x = 0
-          const a = 0.25 + (Math.sin(s.phase) * 0.5 + 0.5) * 0.65
-          ctx.fillStyle = `rgba(255, 255, 255, ${a})`
+          const a = s.baseAlpha * (0.45 + 0.55 * Math.sin(s.phase))
+          ctx.fillStyle = `rgba(226, 232, 255, ${a})`
           ctx.beginPath()
           ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2)
           ctx.fill()
         }
 
-        // 3. Background Distant Clouds
-        drawCloudLayer('back', elapsed)
+        const activeStyle = styleRef.current
 
-        // 4. Organic Blossom-Brush Reveal of the FULL Uploaded Photo
-        mctx.clearRect(0, 0, drawW, drawH)
-        const maxDim = Math.max(drawW, drawH)
-
-        for (let i = 0; i < seeds.length; i++) {
-          const sd = seeds[i]
-          const t = Math.max(0, Math.min(1, (elapsed - sd.delay * 0.65) / 0.85))
-          if (t <= 0) continue
-
-          const px =
-            drawW * 0.5 + Math.cos(sd.angle) * (drawW * 0.58 * sd.distFactor)
-          const py =
-            drawH * 0.5 + Math.sin(sd.angle) * (drawH * 0.58 * sd.distFactor)
-          const r = maxDim * (sd.rFactor + 0.14) * (1 - Math.pow(1 - t, 2.2))
-
-          if (spawnedSeedBlossom[i] === 0 && t > 0.15) {
-            spawnedSeedBlossom[i] = 1
-            for (let b = 0; b < 2; b++) {
-              blossoms.push({
-                x: offsetX + px + (Math.random() - 0.5) * 26,
-                y: offsetY + py + (Math.random() - 0.5) * 26,
-                vx: (Math.random() - 0.5) * 1.1,
-                vy: -0.4 - Math.random() * 0.75,
-                size: 16 + Math.random() * 14,
-                rot: Math.random() * Math.PI * 2,
-                vr: (Math.random() - 0.5) * 0.06,
-                alpha: 0.95,
-                decay: 0.0085,
-                ambient: false,
-              })
-            }
-          }
-
-          const rg = mctx.createRadialGradient(px, py, r * 0.25, px, py, r)
-          rg.addColorStop(0, 'rgba(255,255,255,1)')
-          rg.addColorStop(0.68, 'rgba(255,255,255,0.92)')
-          rg.addColorStop(1, 'rgba(255,255,255,0)')
-          mctx.fillStyle = rg
-          mctx.beginPath()
-          mctx.arc(px, py, r, 0, Math.PI * 2)
-          mctx.fill()
-        }
-
-        // Smooth full-photo alpha completion so all 4 corners & edges reveal 100% cleanly
-        if (elapsed > 1.75) {
-          const fullAlpha = Math.min(1, (elapsed - 1.75) / 0.85)
-          mctx.fillStyle = `rgba(255,255,255,${fullAlpha})`
-          mctx.fillRect(0, 0, drawW, drawH)
-        }
-
-        cctx.globalCompositeOperation = 'source-over'
-        cctx.clearRect(0, 0, drawW, drawH)
-        cctx.drawImage(featheredPhoto, 0, 0)
-        cctx.globalCompositeOperation = 'destination-in'
-        cctx.drawImage(maskCanvas, 0, 0)
-        cctx.globalCompositeOperation = 'source-over'
-
-        ctx.drawImage(composedPhoto, offsetX, offsetY)
-
-        // 5. Foreground Dreamy Clouds Hugging the Portrait Base
-        drawCloudLayer('front', elapsed)
-
-        // 6. Floating Cherry Blossoms Across Photo & Sky
-        for (let i = blossoms.length - 1; i >= 0; i--) {
-          const b = blossoms[i]
-          b.x += b.vx + Math.sin(elapsed * 1.4 + b.rot) * 0.22
-          b.y += b.vy
-          b.rot += b.vr
-          if (!b.ambient) {
-            b.alpha -= b.decay
-            if (b.alpha <= 0) {
-              blossoms.splice(i, 1)
-              continue
-            }
-          } else {
-            if (b.y < offsetY - 30) {
-              b.y = offsetY + drawH * 0.92
-              b.x = offsetX + Math.random() * drawW
-            }
-          }
-
-          ctx.save()
-          ctx.globalAlpha = Math.max(0, b.alpha)
-          ctx.translate(b.x, b.y)
-          ctx.rotate(b.rot)
-          ctx.drawImage(sakuraSprite, -b.size / 2, -b.size / 2, b.size, b.size)
-          ctx.restore()
-        }
-
-        // 7. Luminous Handwritten Cursive Name Written Below Portrait (matching video 00:11 - 00:21)
-        const nameDelay = 2.4
-        if (elapsed > nameDelay) {
-          const writeProgress = Math.min(1, (elapsed - nameDelay) / 1.45)
-          const eased = 1 - Math.pow(1 - writeProgress, 2.2)
-          const label = recipient.trim() || 'Someone Special'
-          const fontSize = Math.max(40, Math.min(68, Math.round(viewW * 0.06)))
-          const nameY = Math.min(viewH - 94, offsetY + drawH + 14)
-
-          ctx.save()
-          ctx.font = `400 ${fontSize}px "Great Vibes", "Dancing Script", Pacifico, Georgia, cursive`
+        // 3. Converging Luminous Particles (0.0s -> 2.3s)
+        if (elapsed < 2.6) {
+          const particleFadeOut = elapsed > 1.85 ? Math.max(0, 1 - (elapsed - 1.85) / 0.75) : 1
           ctx.textAlign = 'center'
           ctx.textBaseline = 'middle'
+          ctx.font = `700 ${Math.max(6, cellSize + 1)}px "JetBrains Mono", Consolas, monospace`
 
-          const measuredW = ctx.measureText(label).width + 64
-          const leftClip = viewW / 2 - measuredW / 2
-          ctx.beginPath()
-          ctx.rect(
-            leftClip,
-            nameY - fontSize * 0.85,
-            measuredW * eased,
-            fontSize * 1.7
+          for (let i = 0; i < convergingGlyphs.length; i++) {
+            const g = convergingGlyphs[i]
+            const t = Math.max(0, Math.min(1, (elapsed - g.delay) / 1.35))
+            const ease = 1 - Math.pow(1 - t, 3)
+
+            // Smooth curved convergence from burst center to exact portrait coordinate
+            const curve = Math.sin(t * Math.PI) * (1 - ease)
+            const x = g.sx + (g.tx - g.sx) * ease + g.cpOffsetX * curve
+            const y = g.sy + (g.ty - g.sy) * ease + g.cpOffsetY * curve
+
+            const alpha =
+              Math.min(1, elapsed * 3.5) *
+              particleFadeOut *
+              (g.bright ? 0.95 : 0.7)
+            if (alpha <= 0.02) continue
+
+            ctx.globalAlpha = alpha
+            ctx.fillStyle = g.color
+            if (t < 0.45) {
+              ctx.fillRect(x - 1.2, y - 1.2, 2.4, 2.4)
+            } else {
+              ctx.fillText(g.char, x, y)
+            }
+          }
+          ctx.globalAlpha = 1
+        }
+
+        // 4. Sharp 4K Portrait + Fine ASCII Mosaic Fusion (fades in smoothly as particles land)
+        const revealAlpha =
+          elapsed < 0.85 ? 0 : Math.min(1, (elapsed - 0.85) / 1.35)
+
+        if (revealAlpha > 0) {
+          // Subtle ambient glow halo framing the portrait
+          const halo = ctx.createRadialGradient(
+            centerX,
+            centerY,
+            Math.min(drawW, drawH) * 0.15,
+            centerX,
+            centerY,
+            Math.max(drawW, drawH) * 0.7
           )
-          ctx.clip()
+          halo.addColorStop(0, `rgba(236, 72, 153, ${0.14 * revealAlpha})`)
+          halo.addColorStop(0.55, `rgba(99, 102, 241, ${0.08 * revealAlpha})`)
+          halo.addColorStop(1, 'rgba(0, 0, 0, 0)')
+          ctx.fillStyle = halo
+          ctx.fillRect(0, 0, viewW, viewH)
 
-          ctx.shadowColor = 'rgba(255, 220, 245, 0.92)'
-          ctx.shadowBlur = 18
-          ctx.fillStyle = '#ffffff'
+          if (activeStyle === 'ascii-matrix') {
+            ctx.globalAlpha = revealAlpha
+            ctx.drawImage(asciiCanvas, offsetX, offsetY, drawW, drawH)
+            ctx.globalAlpha = 1
+          } else if (activeStyle === 'pure-4k') {
+            ctx.globalAlpha = revealAlpha
+            ctx.drawImage(sharpCanvas, offsetX, offsetY, drawW, drawH)
+            ctx.globalAlpha = 1
+          } else {
+            // 'hybrid-4k': Razor-sharp 4K photo foundation + delicate luminous ASCII matrix texture
+            ctx.globalAlpha = revealAlpha * 0.94
+            ctx.drawImage(sharpCanvas, offsetX, offsetY, drawW, drawH)
+
+            ctx.save()
+            ctx.globalAlpha = revealAlpha * 0.38
+            ctx.globalCompositeOperation = 'screen'
+            ctx.drawImage(asciiCanvas, offsetX, offsetY, drawW, drawH)
+            ctx.restore()
+            ctx.globalAlpha = 1
+          }
+        }
+
+        // 5. Shimmering Starlight Glints across Bright Portrait Highlights (video 00:08-00:19)
+        if (elapsed > 1.7) {
+          const glintFade = Math.min(1, (elapsed - 1.7) / 0.8)
+          for (let i = 0; i < glints.length; i++) {
+            const gl = glints[i]
+            const pulse = Math.pow(
+              Math.max(0, Math.sin(elapsed * gl.speed + gl.phase)),
+              4
+            )
+            if (pulse < 0.15) continue
+            ctx.globalAlpha = pulse * 0.72 * glintFade
+            ctx.fillStyle = gl.color
+            ctx.beginPath()
+            ctx.arc(gl.x, gl.y, gl.size * (0.7 + pulse * 0.7), 0, Math.PI * 2)
+            ctx.fill()
+          }
+          ctx.globalAlpha = 1
+        }
+
+        // 6. Interactive Cursor Spotlight Halo (reveals ultra-crisp 4K focus & glow under pointer)
+        if (pointerRef.current.active && elapsed > 1.4) {
+          const px = pointerRef.current.x
+          const py = pointerRef.current.y
+          if (
+            px >= offsetX - 80 &&
+            px <= offsetX + drawW + 80 &&
+            py >= offsetY - 80 &&
+            py <= offsetY + drawH + 80
+          ) {
+            ctx.save()
+            ctx.beginPath()
+            ctx.arc(px, py, 96, 0, Math.PI * 2)
+            ctx.clip()
+            ctx.drawImage(sharpCanvas, offsetX, offsetY, drawW, drawH)
+            ctx.restore()
+
+            const ring = ctx.createRadialGradient(px, py, 10, px, py, 108)
+            ring.addColorStop(0, 'rgba(255, 255, 255, 0.12)')
+            ring.addColorStop(0.7, 'rgba(244, 114, 182, 0.08)')
+            ring.addColorStop(1, 'rgba(244, 114, 182, 0)')
+            ctx.fillStyle = ring
+            ctx.beginPath()
+            ctx.arc(px, py, 108, 0, Math.PI * 2)
+            ctx.fill()
+          }
+        }
+
+        // 7. Recipient Name Written Smoothly Below Portrait
+        if (elapsed > 2.0) {
+          const textAlpha = Math.min(1, (elapsed - 2.0) / 0.9)
+          const label = recipient.trim() || 'Someone Special'
+          const fontSize = Math.max(32, Math.min(54, Math.round(viewW * 0.048)))
+          const nameY = Math.min(viewH - 86, offsetY + drawH + 34)
+
+          ctx.save()
+          ctx.globalAlpha = textAlpha
+          ctx.font = `400 ${fontSize}px "Great Vibes", "Dancing Script", Georgia, cursive`
+          ctx.textAlign = 'center'
+          ctx.textBaseline = 'middle'
+          ctx.shadowColor = 'rgba(244, 114, 182, 0.78)'
+          ctx.shadowBlur = 16
+          ctx.fillStyle = '#fff5fa'
           ctx.fillText(label, viewW / 2, nameY)
           ctx.restore()
         }
@@ -460,47 +493,50 @@ export const PhotoAsciiRevealWidget: React.FC<PhotoAsciiRevealWidgetProps> = ({
       cancelled = true
       cancelAnimationFrame(rafId)
     }
-  }, [activePhoto?.dataUrl, recipient, replayCount])
+  }, [activePhoto?.dataUrl, recipient, replayCount, resizeTick])
 
   if (!activePhoto) return null
 
   return (
-    <div className="fixed inset-0 z-[25] bg-[#0c0f30] overflow-hidden select-none">
-      {/* Full-Viewport Twilight Clouds, Sharp Photo Blossom Reveal & Cursive Name Canvas */}
+    <div className="fixed inset-0 z-[25] bg-[#030408] overflow-hidden select-none">
       <canvas
         ref={canvasRef}
         onPointerMove={(e) => {
           const rect = e.currentTarget.getBoundingClientRect()
-          spawnPointerBlossomRef.current?.(
-            e.clientX - rect.left,
-            e.clientY - rect.top
-          )
+          pointerRef.current = {
+            x: e.clientX - rect.left,
+            y: e.clientY - rect.top,
+            active: true,
+          }
         }}
-        className="block w-full h-full cursor-pointer"
+        onPointerLeave={() => {
+          pointerRef.current.active = false
+        }}
+        className="block w-full h-full cursor-crosshair"
       />
 
       {/* Floating Bottom Controls */}
-      <div className="pointer-events-none fixed bottom-5 left-0 right-0 z-30 flex flex-wrap items-center justify-center gap-3 px-4">
-        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-3 rounded-full bg-black/45 backdrop-blur-md border border-white/20 px-4 py-2 shadow-[0_10px_30px_rgba(0,0,0,0.45)]">
+      <div className="pointer-events-none fixed bottom-4 left-0 right-0 z-30 flex flex-wrap items-center justify-center gap-3 px-4">
+        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2 sm:gap-3 rounded-full bg-black/65 backdrop-blur-md border border-white/20 px-3.5 py-2 shadow-[0_10px_30px_rgba(0,0,0,0.6)]">
           {photos.length > 1 && (
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={() =>
                   setPhotoIdx((i) => (i - 1 + photos.length) % photos.length)
                 }
-                className="rounded-full bg-white/10 hover:bg-white/20 border border-white/20 p-2 text-white transition"
+                className="rounded-full bg-white/10 hover:bg-white/20 border border-white/20 p-1.5 text-white transition"
                 aria-label="Previous photo"
               >
                 <ArrowLeft className="w-4 h-4" />
               </button>
-              <span className="text-xs text-pink-100/90 tabular-nums">
+              <span className="text-xs text-pink-100/90 tabular-nums px-1">
                 {photoIdx + 1} / {photos.length}
               </span>
               <button
                 type="button"
                 onClick={() => setPhotoIdx((i) => (i + 1) % photos.length)}
-                className="rounded-full bg-white/10 hover:bg-white/20 border border-white/20 p-2 text-white transition"
+                className="rounded-full bg-white/10 hover:bg-white/20 border border-white/20 p-1.5 text-white transition"
                 aria-label="Next photo"
               >
                 <ArrowRight className="w-4 h-4" />
@@ -508,10 +544,34 @@ export const PhotoAsciiRevealWidget: React.FC<PhotoAsciiRevealWidgetProps> = ({
             </div>
           )}
 
+          {/* Render Mode Toggle */}
+          <div className="flex items-center rounded-full bg-white/10 border border-white/15 p-0.5 text-[11px] font-medium">
+            {(
+              [
+                { id: 'hybrid-4k', label: '4K + Matrix' },
+                { id: 'pure-4k', label: '4K HD' },
+                { id: 'ascii-matrix', label: 'ASCII' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setStyleMode(opt.id)}
+                className={`rounded-full px-2.5 py-1 transition ${
+                  styleMode === opt.id
+                    ? 'bg-pink-500 text-white shadow-sm'
+                    : 'text-purple-100/75 hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
           <button
             type="button"
             onClick={() => setReplayCount((c) => c + 1)}
-            className="inline-flex items-center gap-1.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/20 px-4 py-2 text-xs font-medium text-purple-100 transition"
+            className="inline-flex items-center gap-1.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/20 px-3.5 py-1.5 text-xs font-medium text-purple-100 transition"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Replay</span>
@@ -523,10 +583,11 @@ export const PhotoAsciiRevealWidget: React.FC<PhotoAsciiRevealWidgetProps> = ({
               soundEngine.playUnlockChime()
               onContinue()
             }}
-            className={`btn-pink-glow inline-flex items-center gap-2 rounded-full px-7 py-2 text-sm font-semibold text-white transition-opacity duration-500 ${
+            className={`btn-pink-glow inline-flex items-center gap-2 rounded-full px-6 py-1.5 text-xs sm:text-sm font-semibold text-white transition-opacity duration-500 ${
               ready ? 'opacity-100' : 'opacity-85'
             }`}
           >
+            <Sparkles className="w-3.5 h-3.5" />
             <span>{continueLabel}</span>
             <ArrowRight className="w-4 h-4" />
           </button>

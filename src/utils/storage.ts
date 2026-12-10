@@ -123,8 +123,10 @@ async function compressPhotoForShare(dataUrl: string): Promise<string> {
         resolve(dataUrl)
         return
       }
+      ctx.imageSmoothingEnabled = true
+      ctx.imageSmoothingQuality = 'high'
       ctx.drawImage(img, 0, 0, width, height)
-      resolve(canvas.toDataURL('image/jpeg', 0.56))
+      resolve(canvas.toDataURL('image/jpeg', 0.62))
     }
     img.onerror = () => resolve(dataUrl)
     img.src = dataUrl
@@ -272,11 +274,19 @@ export async function compressImageFile(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => {
+      const dataUrl = reader.result as string
       const img = new Image()
       img.onload = () => {
-        const maxSide = 1080
+        // Preserve up to true 4K (3840px) resolution with high-quality resampling
+        const maxSide = 3840
+        const needsResize = img.width > maxSide || img.height > maxSide
+        if (!needsResize && file.size <= 4.5 * 1024 * 1024) {
+          resolve(dataUrl)
+          return
+        }
+
         let { width, height } = img
-        if (width > maxSide || height > maxSide) {
+        if (needsResize) {
           if (width >= height) {
             height = Math.round((height * maxSide) / width)
             width = maxSide
@@ -290,14 +300,16 @@ export async function compressImageFile(file: File): Promise<string> {
         canvas.height = height
         const ctx = canvas.getContext('2d')
         if (!ctx) {
-          resolve(reader.result as string)
+          resolve(dataUrl)
           return
         }
+        ctx.imageSmoothingEnabled = true
+        ctx.imageSmoothingQuality = 'high'
         ctx.drawImage(img, 0, 0, width, height)
-        resolve(canvas.toDataURL('image/jpeg', 0.86))
+        resolve(canvas.toDataURL('image/jpeg', 0.94))
       }
       img.onerror = () => reject(new Error('Could not decode image'))
-      img.src = reader.result as string
+      img.src = dataUrl
     }
     reader.onerror = () => reject(new Error('Could not read file'))
     reader.readAsDataURL(file)
