@@ -100,11 +100,14 @@ function fromBase64Url(encoded: string): string {
   return new TextDecoder().decode(bytes)
 }
 
-async function compressPhotoForShare(dataUrl: string): Promise<string> {
+async function compressPhotoForShare(
+  dataUrl: string,
+  maxSide = 560,
+  quality = 0.78
+): Promise<string> {
   return new Promise((resolve) => {
     const img = new Image()
     img.onload = () => {
-      const maxSide = 320
       let { width, height } = img
       if (width > maxSide || height > maxSide) {
         if (width >= height) {
@@ -126,7 +129,7 @@ async function compressPhotoForShare(dataUrl: string): Promise<string> {
       ctx.imageSmoothingEnabled = true
       ctx.imageSmoothingQuality = 'high'
       ctx.drawImage(img, 0, 0, width, height)
-      resolve(canvas.toDataURL('image/jpeg', 0.62))
+      resolve(canvas.toDataURL('image/jpeg', quality))
     }
     img.onerror = () => resolve(dataUrl)
     img.src = dataUrl
@@ -154,10 +157,13 @@ export async function buildFullShareUrl(
   url.search = ''
   url.hash = ''
 
+  const shareSlice = photos.slice(0, 6)
+  const shareSide = shareSlice.length <= 2 ? 720 : 480
+  const shareQuality = shareSlice.length <= 2 ? 0.82 : 0.72
   const compactPhotos = await Promise.all(
-    photos.slice(0, 6).map(async (photo) => ({
+    shareSlice.map(async (photo) => ({
       id: photo.id,
-      d: await compressPhotoForShare(photo.dataUrl),
+      d: await compressPhotoForShare(photo.dataUrl, shareSide, shareQuality),
       cap: photo.caption || '',
       lbl: photo.dateLabel || 'Starlit Memory ✨',
     }))
@@ -274,19 +280,21 @@ export async function compressImageFile(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => {
-      const dataUrl = reader.result as string
+      const originalDataUrl = reader.result as string
       const img = new Image()
       img.onload = () => {
-        // Preserve up to true 4K (3840px) resolution with high-quality resampling
+        // Keep up to full 4K (3840px) resolution untouched when reasonable size for razor-sharp quality
         const maxSide = 3840
-        const needsResize = img.width > maxSide || img.height > maxSide
-        if (!needsResize && file.size <= 4.5 * 1024 * 1024) {
-          resolve(dataUrl)
+        let { width, height } = img
+        if (
+          width <= maxSide &&
+          height <= maxSide &&
+          file.size <= 8 * 1024 * 1024
+        ) {
+          resolve(originalDataUrl)
           return
         }
-
-        let { width, height } = img
-        if (needsResize) {
+        if (width > maxSide || height > maxSide) {
           if (width >= height) {
             height = Math.round((height * maxSide) / width)
             width = maxSide
@@ -300,16 +308,16 @@ export async function compressImageFile(file: File): Promise<string> {
         canvas.height = height
         const ctx = canvas.getContext('2d')
         if (!ctx) {
-          resolve(dataUrl)
+          resolve(originalDataUrl)
           return
         }
         ctx.imageSmoothingEnabled = true
         ctx.imageSmoothingQuality = 'high'
         ctx.drawImage(img, 0, 0, width, height)
-        resolve(canvas.toDataURL('image/jpeg', 0.94))
+        resolve(canvas.toDataURL('image/jpeg', 0.95))
       }
       img.onerror = () => reject(new Error('Could not decode image'))
-      img.src = dataUrl
+      img.src = originalDataUrl
     }
     reader.onerror = () => reject(new Error('Could not read file'))
     reader.readAsDataURL(file)

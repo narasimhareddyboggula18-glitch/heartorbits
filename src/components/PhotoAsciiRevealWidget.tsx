@@ -10,50 +10,81 @@ interface PhotoAsciiRevealWidgetProps {
   onContinue: () => void
 }
 
-type PortraitStyle = 'hybrid-4k' | 'pure-4k' | 'ascii-matrix'
+interface PortraitParticle {
+  hx: number
+  hy: number
+  tx: number
+  ty: number
+  color: string
+  char: string
+  delay: number
+  waveAmp: number
+  waveFreq: number
+  phase: number
+  size: number
+}
 
-interface StarDot {
+interface BgDot {
   x: number
   y: number
   r: number
   phase: number
   speed: number
-  baseAlpha: number
 }
 
-interface ConvergingGlyph {
-  sx: number
-  sy: number
-  tx: number
-  ty: number
-  cpOffsetX: number
-  cpOffsetY: number
-  delay: number
-  color: string
-  char: string
-  size: number
-  twinklePhase: number
-  twinkleSpeed: number
-  bright: boolean
-}
-
-interface GlintSpark {
+interface SparkParticle {
   x: number
   y: number
-  color: string
-  phase: number
-  speed: number
+  vx: number
+  vy: number
   size: number
+  alpha: number
+  color: string
 }
 
 const ASCII_RAMP = ' .:-=+*#%@'
 
+function heartPoint(t: number, scale: number, fillFactor: number) {
+  const sx = 16 * Math.pow(Math.sin(t), 3)
+  const sy = -(
+    13 * Math.cos(t) -
+    5 * Math.cos(2 * t) -
+    2 * Math.cos(3 * t) -
+    Math.cos(4 * t)
+  )
+  return {
+    x: sx * scale * fillFactor,
+    y: sy * scale * fillFactor,
+  }
+}
+
+function roundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  const rad = Math.min(r, w / 2, h / 2)
+  ctx.beginPath()
+  ctx.moveTo(x + rad, y)
+  ctx.lineTo(x + w - rad, y)
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad)
+  ctx.lineTo(x + w, y + h - rad)
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h)
+  ctx.lineTo(x + rad, y + h)
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad)
+  ctx.lineTo(x, y + rad)
+  ctx.quadraticCurveTo(x, y, x + rad, y)
+  ctx.closePath()
+}
+
 /**
- * Full-viewport 4K cosmic particle-matrix reveal inspired by animated-ascii-portrait:
- * 1. Preserves exact aspect ratio & full portrait framing (no cropping or stretching).
- * 2. Renders at up to 3x retina/4K backing pixel resolution with high-quality resampling.
- * 3. Assembles from swirling luminous glyphs into a razor-sharp 4K portrait fused with
- *    a fine starlight ASCII mosaic, live twinkling highlights, and interactive cursor focus.
+ * Animated Heart-to-ASCII-Matrix-to-4K-HD Portrait Reveal:
+ * Opens on a deep obsidian canvas with a pulsing parametric heart of particles,
+ * streams them into a crisp colored ASCII portrait of the user's photo, and
+ * resolves seamlessly into the uncropped, razor-sharp HiDPI 4K original image.
  */
 export const PhotoAsciiRevealWidget: React.FC<PhotoAsciiRevealWidgetProps> = ({
   photos,
@@ -62,36 +93,25 @@ export const PhotoAsciiRevealWidget: React.FC<PhotoAsciiRevealWidgetProps> = ({
   onContinue,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const pointerRef = useRef<{ x: number; y: number; active: boolean }>({
-    x: 0,
-    y: 0,
-    active: false,
-  })
-  const styleRef = useRef<PortraitStyle>('hybrid-4k')
+  const spawnSparkRef = useRef<((x: number, y: number) => void) | null>(null)
+  const matrixOnlyRef = useRef(false)
 
   const [photoIdx, setPhotoIdx] = useState(0)
   const [replayCount, setReplayCount] = useState(0)
-  const [styleMode, setStyleMode] = useState<PortraitStyle>('hybrid-4k')
-  const [resizeTick, setResizeTick] = useState(0)
+  const [matrixOnly, setMatrixOnly] = useState(false)
   const [ready, setReady] = useState(false)
 
   const activePhoto = photos[photoIdx] || photos[0]
 
   useEffect(() => {
-    styleRef.current = styleMode
-  }, [styleMode])
+    matrixOnlyRef.current = matrixOnly
+  }, [matrixOnly])
 
   useEffect(() => {
     if (!activePhoto) {
       onContinue()
     }
   }, [activePhoto, onContinue])
-
-  useEffect(() => {
-    const onResize = () => setResizeTick((t) => t + 1)
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
-  }, [])
 
   useEffect(() => {
     if (!activePhoto?.dataUrl) return
@@ -102,6 +122,7 @@ export const PhotoAsciiRevealWidget: React.FC<PhotoAsciiRevealWidgetProps> = ({
 
     let cancelled = false
     let rafId = 0
+    let cleanupResize: (() => void) | undefined
     setReady(false)
 
     const img = new Image()
@@ -109,195 +130,159 @@ export const PhotoAsciiRevealWidget: React.FC<PhotoAsciiRevealWidgetProps> = ({
     img.onload = () => {
       if (cancelled) return
 
-      const viewW = window.innerWidth
-      const viewH = window.innerHeight
-      // High-DPI up to 3x for crisp 4K display clarity
-      const dpr = Math.min(window.devicePixelRatio || 1, 3)
+      let viewW = window.innerWidth
+      let viewH = window.innerHeight
+      let dpr = Math.min(window.devicePixelRatio || 1, 3)
 
-      canvas.width = Math.round(viewW * dpr)
-      canvas.height = Math.round(viewH * dpr)
-      canvas.style.width = `${viewW}px`
-      canvas.style.height = `${viewH}px`
+      const computeLayout = () => {
+        viewW = window.innerWidth
+        viewH = window.innerHeight
+        dpr = Math.min(window.devicePixelRatio || 1, 3)
 
-      // Safe viewport frame ensuring 100% of the full image always fits cleanly
-      const topPad = 68
-      const bottomPad = 128
-      const sidePad = Math.max(20, Math.round(viewW * 0.04))
-      const availW = Math.max(240, viewW - sidePad * 2)
-      const availH = Math.max(220, viewH - topPad - bottomPad)
+        canvas.width = Math.round(viewW * dpr)
+        canvas.height = Math.round(viewH * dpr)
+        canvas.style.width = `${viewW}px`
+        canvas.style.height = `${viewH}px`
 
-      const natW = Math.max(1, img.naturalWidth || img.width)
-      const natH = Math.max(1, img.naturalHeight || img.height)
-      const fitScale = Math.min(availW / natW, availH / natH)
+        const topMargin = 72
+        const bottomMargin = 136
+        const availW = Math.min(viewW * 0.92, 1080)
+        const availH = Math.max(220, viewH - topMargin - bottomMargin)
+        const scale = Math.min(
+          availW / Math.max(1, img.width),
+          availH / Math.max(1, img.height)
+        )
+        const drawW = Math.max(120, Math.round(img.width * scale))
+        const drawH = Math.max(120, Math.round(img.height * scale))
+        const offsetX = Math.round((viewW - drawW) / 2)
+        const offsetY = Math.round(topMargin + (availH - drawH) / 2)
+        return { drawW, drawH, offsetX, offsetY }
+      }
 
-      const drawW = Math.max(120, Math.round(natW * fitScale))
-      const drawH = Math.max(120, Math.round(natH * fitScale))
-      const offsetX = Math.round((viewW - drawW) / 2)
-      const offsetY = Math.round(topPad + (availH - drawH) / 2)
+      let layout = computeLayout()
 
-      // 1. Pre-render 4K-crisp full photo layer with subtle outer vignette only (outer 4% edge)
-      const sharpCanvas = document.createElement('canvas')
-      sharpCanvas.width = Math.round(drawW * dpr)
-      sharpCanvas.height = Math.round(drawH * dpr)
-      const sctx = sharpCanvas.getContext('2d')
-      if (!sctx) return
+      // Sample pixel colors cleanly from the portrait on a dense grid (~2,400 particles)
+      const buildParticles = (
+        drawW: number,
+        drawH: number,
+        offsetX: number,
+        offsetY: number
+      ): PortraitParticle[] => {
+        const targetCount = 2400
+        const cell = Math.max(
+          5,
+          Math.round(Math.sqrt((drawW * drawH) / targetCount))
+        )
+        const cols = Math.max(18, Math.floor(drawW / cell))
+        const rows = Math.max(18, Math.floor(drawH / cell))
 
-      sctx.scale(dpr, dpr)
-      sctx.imageSmoothingEnabled = true
-      sctx.imageSmoothingQuality = 'high'
-      sctx.drawImage(img, 0, 0, drawW, drawH)
+        const sampler = document.createElement('canvas')
+        sampler.width = cols
+        sampler.height = rows
+        const sctx = sampler.getContext('2d')
+        if (!sctx) return []
+        sctx.imageSmoothingEnabled = true
+        sctx.imageSmoothingQuality = 'high'
+        sctx.drawImage(img, 0, 0, cols, rows)
+        const data = sctx.getImageData(0, 0, cols, rows).data
 
-      // Very delicate outer-edge fade so the photo blends organically into the dark cosmos
-      sctx.globalCompositeOperation = 'destination-in'
-      const hEdge = sctx.createLinearGradient(0, 0, drawW, 0)
-      hEdge.addColorStop(0, 'rgba(255,255,255,0)')
-      hEdge.addColorStop(0.035, 'rgba(255,255,255,1)')
-      hEdge.addColorStop(0.965, 'rgba(255,255,255,1)')
-      hEdge.addColorStop(1, 'rgba(255,255,255,0)')
-      sctx.fillStyle = hEdge
-      sctx.fillRect(0, 0, drawW, drawH)
+        const cx = viewW / 2
+        const cy = offsetY + drawH / 2
+        const heartScale = Math.min(drawW, drawH) * 0.017
 
-      const vEdge = sctx.createLinearGradient(0, 0, 0, drawH)
-      vEdge.addColorStop(0, 'rgba(255,255,255,0)')
-      vEdge.addColorStop(0.035, 'rgba(255,255,255,1)')
-      vEdge.addColorStop(0.955, 'rgba(255,255,255,1)')
-      vEdge.addColorStop(1, 'rgba(255,255,255,0)')
-      sctx.fillStyle = vEdge
-      sctx.fillRect(0, 0, drawW, drawH)
-      sctx.globalCompositeOperation = 'source-over'
+        const list: PortraitParticle[] = []
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const idx = (r * cols + c) * 4
+            const red = data[idx]
+            const green = data[idx + 1]
+            const blue = data[idx + 2]
+            const lum = (0.299 * red + 0.587 * green + 0.114 * blue) / 255
+            if (lum < 0.045) continue
 
-      // 2. Sample portrait pixels onto high-density ASCII grid
-      const cellSize = Math.max(4, Math.min(6, Math.round(Math.min(drawW, drawH) / 135)))
-      const cols = Math.max(24, Math.floor(drawW / cellSize))
-      const rows = Math.max(24, Math.floor(drawH / cellSize))
+            const tx = offsetX + (c + 0.5) * (drawW / cols)
+            const ty = offsetY + (r + 0.5) * (drawH / rows)
 
-      const sampleCanvas = document.createElement('canvas')
-      sampleCanvas.width = cols
-      sampleCanvas.height = rows
-      const smCtx = sampleCanvas.getContext('2d')
-      if (!smCtx) return
-      smCtx.imageSmoothingEnabled = true
-      smCtx.imageSmoothingQuality = 'high'
-      smCtx.drawImage(img, 0, 0, cols, rows)
-      const pixelData = smCtx.getImageData(0, 0, cols, rows).data
+            const angle = Math.random() * Math.PI * 2
+            const fill = 0.28 + Math.pow(Math.random(), 0.55) * 0.72
+            const hp = heartPoint(angle, heartScale, fill)
 
-      // Pre-render the ultra-sharp ASCII mosaic layer ONCE at full DPR resolution
-      const asciiCanvas = document.createElement('canvas')
-      asciiCanvas.width = Math.round(drawW * dpr)
-      asciiCanvas.height = Math.round(drawH * dpr)
-      const actx = asciiCanvas.getContext('2d')
-      if (!actx) return
+            const charIndex = Math.min(
+              ASCII_RAMP.length - 1,
+              Math.max(1, Math.floor(lum * (ASCII_RAMP.length - 1)))
+            )
+            const glyph =
+              Math.random() < 0.06
+                ? '♡'
+                : Math.random() < 0.08
+                ? '✦'
+                : ASCII_RAMP[charIndex]
 
-      actx.scale(dpr, dpr)
-      actx.fillStyle = 'rgba(4, 5, 10, 0.96)'
-      actx.fillRect(0, 0, drawW, drawH)
-      actx.textAlign = 'center'
-      actx.textBaseline = 'middle'
-      const glyphFontSize = Math.max(5, cellSize + 1.1)
-      actx.font = `700 ${glyphFontSize}px "JetBrains Mono", "Fira Code", Consolas, monospace`
+            const distNorm = Math.hypot(
+              (tx - cx) / (drawW * 0.6),
+              (ty - cy) / (drawH * 0.6)
+            )
 
-      const convergingGlyphs: ConvergingGlyph[] = []
-      const glints: GlintSpark[] = []
-      const centerX = offsetX + drawW / 2
-      const centerY = offsetY + drawH / 2
-      const stepForParticles = cols * rows > 14000 ? 2 : 1
-
-      for (let r = 0; r < rows; r++) {
-        for (let c = 0; c < cols; c++) {
-          const idx = (r * cols + c) * 4
-          const red = pixelData[idx]
-          const green = pixelData[idx + 1]
-          const blue = pixelData[idx + 2]
-          const alpha = pixelData[idx + 3]
-          if (alpha < 15) continue
-
-          const lum = (0.299 * red + 0.587 * green + 0.114 * blue) / 255
-          const charIdx = Math.min(
-            ASCII_RAMP.length - 1,
-            Math.max(1, Math.floor(lum * (ASCII_RAMP.length - 1)))
-          )
-          const ch = ASCII_RAMP[charIdx]
-
-          // Boost dark tone readability slightly inside ASCII-only mode without washing out contrast
-          const boost = lum < 0.14 ? 1.35 : 1.08
-          const cr = Math.min(255, Math.round(red * boost))
-          const cg = Math.min(255, Math.round(green * boost))
-          const cb = Math.min(255, Math.round(blue * boost))
-          const colorStr = `rgb(${cr},${cg},${cb})`
-
-          const localX = (c + 0.5) * cellSize
-          const localY = (r + 0.5) * cellSize
-
-          // Edge vignette fade on ASCII canvas too
-          const nx = c / cols
-          const ny = r / rows
-          const edgeAlpha =
-            Math.min(1, nx / 0.04, (1 - nx) / 0.04) *
-            Math.min(1, ny / 0.04, (1 - ny) / 0.045)
-
-          if (edgeAlpha > 0.04) {
-            actx.globalAlpha = edgeAlpha * (0.28 + lum * 0.72)
-            actx.fillStyle = colorStr
-            actx.fillText(ch, localX, localY)
-          }
-
-          // Collect representative twinkling highlight specks (like video 00:08-00:19)
-          if (lum > 0.58 && (r * 31 + c * 17) % 29 === 0 && glints.length < 240) {
-            glints.push({
-              x: offsetX + localX,
-              y: offsetY + localY,
-              color: `rgba(${Math.min(255, cr + 45)},${Math.min(255, cg + 45)},${Math.min(255, cb + 55)},1)`,
+            list.push({
+              hx: cx + hp.x,
+              hy: cy + hp.y,
+              tx,
+              ty,
+              color: `rgb(${red},${green},${blue})`,
+              char: glyph,
+              delay: 0.52 + distNorm * 0.58 + Math.random() * 0.25,
+              waveAmp: (Math.random() - 0.5) * 84,
+              waveFreq: 1.5 + Math.random() * 2.5,
               phase: Math.random() * Math.PI * 2,
-              speed: 2.2 + Math.random() * 2.6,
-              size: 1.2 + Math.random() * 1.4,
+              size: Math.max(7, Math.round(cell * 1.12)),
             })
           }
-
-          // Build converging particle-stars for the opening swirl assembly
-          if (
-            (r % stepForParticles === 0 && c % stepForParticles === 0) ||
-            (lum > 0.65 && (r + c) % 2 === 0)
-          ) {
-            if (convergingGlyphs.length < 4400) {
-              const angle = Math.random() * Math.PI * 2
-              const burstDist = 20 + Math.random() * Math.min(drawW, drawH) * 0.58
-              const distFromCenter = Math.hypot(
-                offsetX + localX - centerX,
-                offsetY + localY - centerY
-              )
-              const normDist =
-                distFromCenter / Math.max(1, Math.hypot(drawW / 2, drawH / 2))
-
-              convergingGlyphs.push({
-                sx: centerX + Math.cos(angle) * burstDist,
-                sy: centerY + Math.sin(angle) * burstDist,
-                tx: offsetX + localX,
-                ty: offsetY + localY,
-                cpOffsetX: (Math.random() - 0.5) * 140,
-                cpOffsetY: (Math.random() - 0.5) * 140,
-                delay: normDist * 0.55 + Math.random() * 0.35,
-                color: colorStr,
-                char: ch,
-                size: Math.max(5.5, cellSize * (stepForParticles === 2 ? 1.2 : 1.0)),
-                twinklePhase: Math.random() * Math.PI * 2,
-                twinkleSpeed: 2 + Math.random() * 3,
-                bright: lum > 0.45,
-              })
-            }
-          }
         }
+        return list
       }
-      actx.globalAlpha = 1
 
-      // Background cosmic starfield
-      const stars: StarDot[] = Array.from({ length: 165 }, () => ({
+      let particles = buildParticles(
+        layout.drawW,
+        layout.drawH,
+        layout.offsetX,
+        layout.offsetY
+      )
+
+      const bgDots: BgDot[] = Array.from({ length: 130 }, () => ({
         x: Math.random() * viewW,
         y: Math.random() * viewH,
-        r: 0.6 + Math.random() * 1.4,
+        r: 0.7 + Math.random() * 1.4,
         phase: Math.random() * Math.PI * 2,
-        speed: 0.018 + Math.random() * 0.032,
-        baseAlpha: 0.2 + Math.random() * 0.55,
+        speed: 0.018 + Math.random() * 0.03,
       }))
+
+      const sparks: SparkParticle[] = []
+      spawnSparkRef.current = (sx: number, sy: number) => {
+        if (sparks.length > 70) return
+        const colors = ['#f9a8d4', '#fde68a', '#e9d5ff', '#ffffff']
+        for (let i = 0; i < 2; i++) {
+          sparks.push({
+            x: sx + (Math.random() - 0.5) * 14,
+            y: sy + (Math.random() - 0.5) * 14,
+            vx: (Math.random() - 0.5) * 1.2,
+            vy: -0.5 - Math.random() * 0.9,
+            size: 1.2 + Math.random() * 2,
+            alpha: 0.9,
+            color: colors[Math.floor(Math.random() * colors.length)],
+          })
+        }
+      }
+
+      const handleResize = () => {
+        layout = computeLayout()
+        particles = buildParticles(
+          layout.drawW,
+          layout.drawH,
+          layout.offsetX,
+          layout.offsetY
+        )
+      }
+      window.addEventListener('resize', handleResize)
 
       const startTime = performance.now()
       let unlockedFlag = false
@@ -305,178 +290,165 @@ export const PhotoAsciiRevealWidget: React.FC<PhotoAsciiRevealWidgetProps> = ({
       const render = (now: number) => {
         if (cancelled) return
         const elapsed = (now - startTime) / 1000
-        if (!unlockedFlag && elapsed > 2.2) {
+        if (!unlockedFlag && elapsed > 2.4) {
           unlockedFlag = true
           setReady(true)
         }
 
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        const { drawW, drawH, offsetX, offsetY } = layout
+        const cx = viewW / 2
+        const cy = offsetY + drawH / 2
 
-        // 1. Deep Cosmic Obsidian Canvas (#04050b -> #0b0d1e -> #04050b)
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        ctx.imageSmoothingEnabled = true
+        ctx.imageSmoothingQuality = 'high'
+
+        // 1. Deep Obsidian Studio Backdrop (matching video 00:04 - 00:18)
         const bgGrad = ctx.createRadialGradient(
-          centerX,
-          centerY,
+          cx,
+          cy,
           40,
-          centerX,
-          centerY,
-          Math.max(viewW, viewH) * 0.72
+          cx,
+          cy,
+          Math.max(viewW, viewH) * 0.78
         )
-        bgGrad.addColorStop(0, '#0f1229')
-        bgGrad.addColorStop(0.55, '#070914')
-        bgGrad.addColorStop(1, '#030408')
+        bgGrad.addColorStop(0, '#12081e')
+        bgGrad.addColorStop(0.45, '#070611')
+        bgGrad.addColorStop(1, '#030307')
         ctx.fillStyle = bgGrad
         ctx.fillRect(0, 0, viewW, viewH)
 
-        // 2. Ambient Cosmic Stars
-        for (const s of stars) {
-          s.phase += s.speed
-          const a = s.baseAlpha * (0.45 + 0.55 * Math.sin(s.phase))
-          ctx.fillStyle = `rgba(226, 232, 255, ${a})`
+        // Subtle ambient studio dots
+        for (const d of bgDots) {
+          d.phase += d.speed
+          const a = 0.12 + (Math.sin(d.phase) * 0.5 + 0.5) * 0.34
+          ctx.fillStyle = `rgba(244, 180, 224, ${a})`
           ctx.beginPath()
-          ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2)
+          ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2)
           ctx.fill()
         }
 
-        const activeStyle = styleRef.current
+        // 2. Smooth 4K HD Proper Image Cross-Fade (2.15s -> 3.15s, crisp forever after)
+        const hdProgress = matrixOnlyRef.current
+          ? 0
+          : Math.max(0, Math.min(1, (elapsed - 2.15) / 1.0))
+        const hdAlpha = hdProgress * hdProgress * (3 - 2 * hdProgress)
 
-        // 3. Converging Luminous Particles (0.0s -> 2.3s)
-        if (elapsed < 2.6) {
-          const particleFadeOut = elapsed > 1.85 ? Math.max(0, 1 - (elapsed - 1.85) / 0.75) : 1
+        if (hdAlpha > 0.01) {
+          ctx.save()
+          // Soft luminous halo behind the framed 4K image
+          ctx.shadowColor = 'rgba(244, 114, 182, 0.32)'
+          ctx.shadowBlur = 42 * hdAlpha
+          ctx.fillStyle = `rgba(10, 6, 18, ${hdAlpha})`
+          roundedRectPath(ctx, offsetX, offsetY, drawW, drawH, 20)
+          ctx.fill()
+          ctx.restore()
+
+          ctx.save()
+          ctx.globalAlpha = hdAlpha
+          roundedRectPath(ctx, offsetX, offsetY, drawW, drawH, 20)
+          ctx.clip()
+          // Draw directly onto the HiDPI canvas at native physical pixel precision
+          ctx.drawImage(img, offsetX, offsetY, drawW, drawH)
+          ctx.restore()
+
+          // Subtle crisp glass rim
+          ctx.save()
+          ctx.globalAlpha = hdAlpha * 0.72
+          ctx.strokeStyle = 'rgba(255, 228, 242, 0.28)'
+          ctx.lineWidth = 1.25
+          roundedRectPath(ctx, offsetX, offsetY, drawW, drawH, 20)
+          ctx.stroke()
+          ctx.restore()
+        }
+
+        // 3. Heart-Stream Particle -> Glowing Colored ASCII Portrait Layer
+        const asciiAlpha = matrixOnlyRef.current ? 1 : Math.max(0, 1 - hdAlpha * 1.12)
+        if (asciiAlpha > 0.01) {
+          const beat =
+            elapsed < 1.1 ? 1 + Math.sin(elapsed * 7.2) * 0.045 : 1
+
+          ctx.save()
           ctx.textAlign = 'center'
           ctx.textBaseline = 'middle'
-          ctx.font = `700 ${Math.max(6, cellSize + 1)}px "JetBrains Mono", Consolas, monospace`
+          ctx.font = `700 ${particles[0]?.size ?? 10}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`
 
-          for (let i = 0; i < convergingGlyphs.length; i++) {
-            const g = convergingGlyphs[i]
-            const t = Math.max(0, Math.min(1, (elapsed - g.delay) / 1.35))
-            const ease = 1 - Math.pow(1 - t, 3)
+          for (let i = 0; i < particles.length; i++) {
+            const p = particles[i]
+            const rawT = Math.max(0, Math.min(1, (elapsed - p.delay) / 1.25))
+            const ease = 1 - Math.pow(1 - rawT, 3)
 
-            // Smooth curved convergence from burst center to exact portrait coordinate
-            const curve = Math.sin(t * Math.PI) * (1 - ease)
-            const x = g.sx + (g.tx - g.sx) * ease + g.cpOffsetX * curve
-            const y = g.sy + (g.ty - g.sy) * ease + g.cpOffsetY * curve
+            const hx = cx + (p.hx - cx) * beat
+            const hy = cy + (p.hy - cy) * beat
 
-            const alpha =
-              Math.min(1, elapsed * 3.5) *
-              particleFadeOut *
-              (g.bright ? 0.95 : 0.7)
-            if (alpha <= 0.02) continue
+            const streamArc = Math.sin(ease * Math.PI)
+            const px =
+              hx +
+              (p.tx - hx) * ease +
+              Math.sin(ease * p.waveFreq + p.phase) * p.waveAmp * streamArc
+            const py =
+              hy +
+              (p.ty - hy) * ease +
+              Math.cos(ease * p.waveFreq + p.phase) *
+                (p.waveAmp * 0.45) *
+                streamArc
 
-            ctx.globalAlpha = alpha
-            ctx.fillStyle = g.color
-            if (t < 0.45) {
-              ctx.fillRect(x - 1.2, y - 1.2, 2.4, 2.4)
-            } else {
-              ctx.fillText(g.char, x, y)
-            }
+            const shimmer =
+              rawT >= 1 ? 0.88 + Math.sin(elapsed * 2.5 + p.phase) * 0.12 : 0.95
+            ctx.globalAlpha = asciiAlpha * shimmer
+            ctx.fillStyle = p.color
+            ctx.fillText(p.char, px, py)
           }
-          ctx.globalAlpha = 1
+          ctx.restore()
         }
 
-        // 4. Sharp 4K Portrait + Fine ASCII Mosaic Fusion (fades in smoothly as particles land)
-        const revealAlpha =
-          elapsed < 0.85 ? 0 : Math.min(1, (elapsed - 0.85) / 1.35)
-
-        if (revealAlpha > 0) {
-          // Subtle ambient glow halo framing the portrait
-          const halo = ctx.createRadialGradient(
-            centerX,
-            centerY,
-            Math.min(drawW, drawH) * 0.15,
-            centerX,
-            centerY,
-            Math.max(drawW, drawH) * 0.7
-          )
-          halo.addColorStop(0, `rgba(236, 72, 153, ${0.14 * revealAlpha})`)
-          halo.addColorStop(0.55, `rgba(99, 102, 241, ${0.08 * revealAlpha})`)
-          halo.addColorStop(1, 'rgba(0, 0, 0, 0)')
-          ctx.fillStyle = halo
-          ctx.fillRect(0, 0, viewW, viewH)
-
-          if (activeStyle === 'ascii-matrix') {
-            ctx.globalAlpha = revealAlpha
-            ctx.drawImage(asciiCanvas, offsetX, offsetY, drawW, drawH)
-            ctx.globalAlpha = 1
-          } else if (activeStyle === 'pure-4k') {
-            ctx.globalAlpha = revealAlpha
-            ctx.drawImage(sharpCanvas, offsetX, offsetY, drawW, drawH)
-            ctx.globalAlpha = 1
-          } else {
-            // 'hybrid-4k': Razor-sharp 4K photo foundation + delicate luminous ASCII matrix texture
-            ctx.globalAlpha = revealAlpha * 0.94
-            ctx.drawImage(sharpCanvas, offsetX, offsetY, drawW, drawH)
-
-            ctx.save()
-            ctx.globalAlpha = revealAlpha * 0.38
-            ctx.globalCompositeOperation = 'screen'
-            ctx.drawImage(asciiCanvas, offsetX, offsetY, drawW, drawH)
-            ctx.restore()
-            ctx.globalAlpha = 1
+        // 4. Interactive Cursor Stardust Sparks
+        for (let i = sparks.length - 1; i >= 0; i--) {
+          const sp = sparks[i]
+          sp.x += sp.vx
+          sp.y += sp.vy
+          sp.alpha -= 0.022
+          if (sp.alpha <= 0) {
+            sparks.splice(i, 1)
+            continue
           }
+          ctx.save()
+          ctx.globalAlpha = sp.alpha
+          ctx.fillStyle = sp.color
+          ctx.beginPath()
+          ctx.arc(sp.x, sp.y, sp.size, 0, Math.PI * 2)
+          ctx.fill()
+          ctx.restore()
         }
 
-        // 5. Shimmering Starlight Glints across Bright Portrait Highlights (video 00:08-00:19)
-        if (elapsed > 1.7) {
-          const glintFade = Math.min(1, (elapsed - 1.7) / 0.8)
-          for (let i = 0; i < glints.length; i++) {
-            const gl = glints[i]
-            const pulse = Math.pow(
-              Math.max(0, Math.sin(elapsed * gl.speed + gl.phase)),
-              4
-            )
-            if (pulse < 0.15) continue
-            ctx.globalAlpha = pulse * 0.72 * glintFade
-            ctx.fillStyle = gl.color
-            ctx.beginPath()
-            ctx.arc(gl.x, gl.y, gl.size * (0.7 + pulse * 0.7), 0, Math.PI * 2)
-            ctx.fill()
-          }
-          ctx.globalAlpha = 1
-        }
-
-        // 6. Interactive Cursor Spotlight Halo (reveals ultra-crisp 4K focus & glow under pointer)
-        if (pointerRef.current.active && elapsed > 1.4) {
-          const px = pointerRef.current.x
-          const py = pointerRef.current.y
-          if (
-            px >= offsetX - 80 &&
-            px <= offsetX + drawW + 80 &&
-            py >= offsetY - 80 &&
-            py <= offsetY + drawH + 80
-          ) {
-            ctx.save()
-            ctx.beginPath()
-            ctx.arc(px, py, 96, 0, Math.PI * 2)
-            ctx.clip()
-            ctx.drawImage(sharpCanvas, offsetX, offsetY, drawW, drawH)
-            ctx.restore()
-
-            const ring = ctx.createRadialGradient(px, py, 10, px, py, 108)
-            ring.addColorStop(0, 'rgba(255, 255, 255, 0.12)')
-            ring.addColorStop(0.7, 'rgba(244, 114, 182, 0.08)')
-            ring.addColorStop(1, 'rgba(244, 114, 182, 0)')
-            ctx.fillStyle = ring
-            ctx.beginPath()
-            ctx.arc(px, py, 108, 0, Math.PI * 2)
-            ctx.fill()
-          }
-        }
-
-        // 7. Recipient Name Written Smoothly Below Portrait
-        if (elapsed > 2.0) {
-          const textAlpha = Math.min(1, (elapsed - 2.0) / 0.9)
+        // 5. Recipient Cursive Signature Below Portrait (never overlapping photo or buttons)
+        const nameDelay = 2.05
+        if (elapsed > nameDelay) {
+          const writeProgress = Math.min(1, (elapsed - nameDelay) / 1.2)
+          const eased = 1 - Math.pow(1 - writeProgress, 2.2)
           const label = recipient.trim() || 'Someone Special'
-          const fontSize = Math.max(32, Math.min(54, Math.round(viewW * 0.048)))
+          const fontSize = Math.max(30, Math.min(50, Math.round(viewW * 0.042)))
           const nameY = Math.min(viewH - 86, offsetY + drawH + 34)
 
           ctx.save()
-          ctx.globalAlpha = textAlpha
           ctx.font = `400 ${fontSize}px "Great Vibes", "Dancing Script", Georgia, cursive`
           ctx.textAlign = 'center'
           ctx.textBaseline = 'middle'
-          ctx.shadowColor = 'rgba(244, 114, 182, 0.78)'
+
+          const measuredW = ctx.measureText(label).width + 64
+          const leftClip = viewW / 2 - measuredW / 2
+          ctx.beginPath()
+          ctx.rect(
+            leftClip,
+            nameY - fontSize * 0.85,
+            measuredW * eased,
+            fontSize * 1.7
+          )
+          ctx.clip()
+
+          ctx.shadowColor = 'rgba(244, 114, 182, 0.85)'
           ctx.shadowBlur = 16
-          ctx.fillStyle = '#fff5fa'
+          ctx.fillStyle = '#fff5fb'
           ctx.fillText(label, viewW / 2, nameY)
           ctx.restore()
         }
@@ -485,6 +457,9 @@ export const PhotoAsciiRevealWidget: React.FC<PhotoAsciiRevealWidgetProps> = ({
       }
 
       rafId = requestAnimationFrame(render)
+      cleanupResize = () => {
+        window.removeEventListener('resize', handleResize)
+      }
     }
 
     img.src = activePhoto.dataUrl
@@ -492,51 +467,48 @@ export const PhotoAsciiRevealWidget: React.FC<PhotoAsciiRevealWidgetProps> = ({
     return () => {
       cancelled = true
       cancelAnimationFrame(rafId)
+      cleanupResize?.()
     }
-  }, [activePhoto?.dataUrl, recipient, replayCount, resizeTick])
+  }, [activePhoto?.dataUrl, recipient, replayCount])
 
   if (!activePhoto) return null
 
   return (
-    <div className="fixed inset-0 z-[25] bg-[#030408] overflow-hidden select-none">
+    <div className="fixed inset-0 z-[25] bg-[#040409] overflow-hidden select-none">
       <canvas
         ref={canvasRef}
         onPointerMove={(e) => {
           const rect = e.currentTarget.getBoundingClientRect()
-          pointerRef.current = {
-            x: e.clientX - rect.left,
-            y: e.clientY - rect.top,
-            active: true,
-          }
+          spawnSparkRef.current?.(
+            e.clientX - rect.left,
+            e.clientY - rect.top
+          )
         }}
-        onPointerLeave={() => {
-          pointerRef.current.active = false
-        }}
-        className="block w-full h-full cursor-crosshair"
+        className="block w-full h-full cursor-pointer"
       />
 
       {/* Floating Bottom Controls */}
       <div className="pointer-events-none fixed bottom-4 left-0 right-0 z-30 flex flex-wrap items-center justify-center gap-3 px-4">
-        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2 sm:gap-3 rounded-full bg-black/65 backdrop-blur-md border border-white/20 px-3.5 py-2 shadow-[0_10px_30px_rgba(0,0,0,0.6)]">
+        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2.5 rounded-full bg-black/60 backdrop-blur-md border border-white/20 px-4 py-2 shadow-[0_10px_30px_rgba(0,0,0,0.55)]">
           {photos.length > 1 && (
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={() =>
                   setPhotoIdx((i) => (i - 1 + photos.length) % photos.length)
                 }
-                className="rounded-full bg-white/10 hover:bg-white/20 border border-white/20 p-1.5 text-white transition"
+                className="rounded-full bg-white/10 hover:bg-white/20 border border-white/20 p-2 text-white transition"
                 aria-label="Previous photo"
               >
                 <ArrowLeft className="w-4 h-4" />
               </button>
-              <span className="text-xs text-pink-100/90 tabular-nums px-1">
+              <span className="text-xs text-pink-100/90 tabular-nums">
                 {photoIdx + 1} / {photos.length}
               </span>
               <button
                 type="button"
                 onClick={() => setPhotoIdx((i) => (i + 1) % photos.length)}
-                className="rounded-full bg-white/10 hover:bg-white/20 border border-white/20 p-1.5 text-white transition"
+                className="rounded-full bg-white/10 hover:bg-white/20 border border-white/20 p-2 text-white transition"
                 aria-label="Next photo"
               >
                 <ArrowRight className="w-4 h-4" />
@@ -544,34 +516,27 @@ export const PhotoAsciiRevealWidget: React.FC<PhotoAsciiRevealWidgetProps> = ({
             </div>
           )}
 
-          {/* Render Mode Toggle */}
-          <div className="flex items-center rounded-full bg-white/10 border border-white/15 p-0.5 text-[11px] font-medium">
-            {(
-              [
-                { id: 'hybrid-4k', label: '4K + Matrix' },
-                { id: 'pure-4k', label: '4K HD' },
-                { id: 'ascii-matrix', label: 'ASCII' },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setStyleMode(opt.id)}
-                className={`rounded-full px-2.5 py-1 transition ${
-                  styleMode === opt.id
-                    ? 'bg-pink-500 text-white shadow-sm'
-                    : 'text-purple-100/75 hover:text-white'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          <button
+            type="button"
+            onClick={() => setMatrixOnly((m) => !m)}
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-medium transition ${
+              matrixOnly
+                ? 'bg-pink-500/30 border-pink-300/60 text-pink-100'
+                : 'bg-white/10 hover:bg-white/20 border-white/20 text-purple-100'
+            }`}
+            title="Switch between 4K HD Photo and ASCII Matrix Portrait"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>{matrixOnly ? '4K HD' : 'ASCII Art'}</span>
+          </button>
 
           <button
             type="button"
-            onClick={() => setReplayCount((c) => c + 1)}
-            className="inline-flex items-center gap-1.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/20 px-3.5 py-1.5 text-xs font-medium text-purple-100 transition"
+            onClick={() => {
+              setMatrixOnly(false)
+              setReplayCount((c) => c + 1)
+            }}
+            className="inline-flex items-center gap-1.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/20 px-4 py-2 text-xs font-medium text-purple-100 transition"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Replay</span>
@@ -583,11 +548,10 @@ export const PhotoAsciiRevealWidget: React.FC<PhotoAsciiRevealWidgetProps> = ({
               soundEngine.playUnlockChime()
               onContinue()
             }}
-            className={`btn-pink-glow inline-flex items-center gap-2 rounded-full px-6 py-1.5 text-xs sm:text-sm font-semibold text-white transition-opacity duration-500 ${
+            className={`btn-pink-glow inline-flex items-center gap-2 rounded-full px-7 py-2 text-sm font-semibold text-white transition-opacity duration-500 ${
               ready ? 'opacity-100' : 'opacity-85'
             }`}
           >
-            <Sparkles className="w-3.5 h-3.5" />
             <span>{continueLabel}</span>
             <ArrowRight className="w-4 h-4" />
           </button>
